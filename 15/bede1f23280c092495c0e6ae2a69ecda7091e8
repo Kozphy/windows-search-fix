@@ -1,0 +1,31 @@
+scripts/Repair-WindowsSearch.ps1
+  s_d87d39c2215240::t_778b322c5e984a 1-392
+.gitignore
+  s_d87d39c2215240::t_65030176149d95 1-52
+LICENSE
+  s_d87d39c2215240::t_f5f503c2eb4b7d 1-21
+README.md
+  s_d87d39c2215240::t_2efb7c6771b7f2 1-50
+Run-Fix.cmd
+  s_d87d39c2215240::t_ddfa4344775a5a 1-9
+requirements.txt
+  s_d87d39c2215240::t_6f60d4392e40bb 1-6
+search_fix_gui.py
+  s_d87d39c2215240::t_af95f1b4a0723c 1-186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "15bede1f23280c092495c0e6ae2a69ecda7091e8",
+  "prompts": {},
+  "sessions": {
+    "s_d87d39c2215240": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "2b7f4707-9b0c-4f68-a9f3-84aa287c21f3",
+        "model": "default"
+      },
+      "human_author": "Zixsa <50504962+Kozphy@users.noreply.github.com>"
+    }
+  }
+}
