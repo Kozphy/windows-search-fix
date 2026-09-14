@@ -1,0 +1,6 @@
+# Windows Search Fix uses Python 3.10+ standard library only
+# (tkinter, pathlib, subprocess, json, threading).
+# No third-party packages are required.
+#
+# Run the GUI:
+#   python search_fix_gui.py
