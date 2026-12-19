@@ -37,13 +37,19 @@ $result = [ordered]@{
     searchhost_running  = $null
     systemindex_ok      = $null
     systemindex_hits    = 0
+    notepad_found       = $null
     bingsearch_ok       = $null
     webview2_ok         = $null
     bing_reachable      = $null
     likely_layer        = 'unknown'
+    before              = $null
+    after               = $null
+    failed_checks       = @()
     actions_taken       = New-Object System.Collections.Generic.List[string]
     success             = $false
     message             = ''
+    log_file            = $logFile
+    json_file           = $resultJson
 }
 
 function Write-Log([string]$Message, [string]$Level = 'INFO') {
@@ -53,12 +59,15 @@ function Write-Log([string]$Message, [string]$Level = 'INFO') {
 }
 
 function Test-SystemIndex {
+    param(
+        [string]$Query = 'SELECT TOP 5 System.ItemNameDisplay FROM SYSTEMINDEX'
+    )
     $out = [ordered]@{ Ok = $false; Hits = 0; Error = $null; Samples = @() }
     try {
         $conn = New-Object -ComObject ADODB.Connection
         $conn.Open("Provider=Search.CollatorDSO;Extended Properties='Application=Windows'")
         $rs = New-Object -ComObject ADODB.Recordset
-        $rs.Open('SELECT TOP 5 System.ItemNameDisplay FROM SYSTEMINDEX', $conn)
+        $rs.Open($Query, $conn)
         while (-not $rs.EOF -and $out.Samples.Count -lt 5) {
             $out.Samples += [string]$rs.Fields.Item(0).Value
             $out.Hits++
@@ -73,6 +82,32 @@ function Test-SystemIndex {
         $out.Ok = $false
     }
     return $out
+}
+
+function Test-NotepadIndexed {
+    $queries = @(
+        "SELECT TOP 5 System.ItemNameDisplay FROM SYSTEMINDEX WHERE System.FileName LIKE 'notepad%'",
+        "SELECT TOP 5 System.ItemNameDisplay FROM SYSTEMINDEX WHERE System.ItemNameDisplay LIKE 'Notepad%'"
+    )
+    foreach ($q in $queries) {
+        $hit = Test-SystemIndex -Query $q
+        if ($hit.Ok) { return $hit }
+    }
+    return [ordered]@{ Ok = $false; Hits = 0; Error = $null; Samples = @() }
+}
+
+function Get-Snapshot {
+    return [ordered]@{
+        wsearch_running    = $result.wsearch_running
+        searchhost_running = $result.searchhost_running
+        systemindex_ok     = $result.systemindex_ok
+        systemindex_hits   = $result.systemindex_hits
+        notepad_found      = $result.notepad_found
+        bingsearch_ok      = $result.bingsearch_ok
+        webview2_ok        = $result.webview2_ok
+        bing_reachable     = $result.bing_reachable
+        likely_layer       = $result.likely_layer
+    }
 }
 
 function Get-Diagnosis {
@@ -93,13 +128,28 @@ function Get-Diagnosis {
     if ($idx.Error) { Write-Log ("SYSTEMINDEX error: {0}" -f $idx.Error) 'WARN' }
     foreach ($s in $idx.Samples) { Write-Log ("  sample: {0}" -f $s) }
 
+    $notepad = Test-NotepadIndexed
+    $result.notepad_found = [bool]$notepad.Ok
+    Write-Log ("Notepad indexed: {0} hits={1}" -f $notepad.Ok, $notepad.Hits)
+
     $bing = Get-AppxPackage -Name 'Microsoft.BingSearch' -ErrorAction SilentlyContinue
     $result.bingsearch_ok = ($bing -and $bing.Status -eq 'Ok')
     Write-Log ("BingSearch: present={0} version={1} status={2}" -f [bool]$bing, $(if ($bing) { $bing.Version } else { '-' }), $(if ($bing) { $bing.Status } else { '-' }))
 
-    $wvKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
     $wv = $null
-    if (Test-Path $wvKey) { $wv = (Get-ItemProperty $wvKey -ErrorAction SilentlyContinue).pv }
+    $wvKeys = @(
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+        'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    )
+    foreach ($wvKey in $wvKeys) {
+        if (Test-Path $wvKey) {
+            $candidate = (Get-ItemProperty $wvKey -ErrorAction SilentlyContinue).pv
+            if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+                $wv = $candidate
+                break
+            }
+        }
+    }
     $result.webview2_ok = -not [string]::IsNullOrWhiteSpace($wv)
     Write-Log ("WebView2 runtime: {0}" -f $(if ($wv) { $wv } else { 'not found' }))
 
@@ -128,6 +178,49 @@ function Get-Diagnosis {
     }
     Write-Log ("Likely layer: {0}" -f $result.likely_layer)
     return $result
+}
+
+function Wait-SearchHost {
+    param([int]$Seconds = 8)
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (Get-Process SearchHost -ErrorAction SilentlyContinue) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return [bool](Get-Process SearchHost -ErrorAction SilentlyContinue)
+}
+
+function Get-FailedChecks {
+    $failed = New-Object System.Collections.Generic.List[string]
+    if (-not $result.wsearch_running) { $failed.Add('WSearch service is not running') }
+    if (-not $result.searchhost_running) { $failed.Add('SearchHost is not running') }
+    if (-not $result.systemindex_ok) { $failed.Add('SYSTEMINDEX returned no hits') }
+    if (-not $result.bingsearch_ok) { $failed.Add('BingSearch package is missing or unhealthy') }
+    if (-not $result.webview2_ok) { $failed.Add('WebView2 runtime was not found') }
+    return @($failed)
+}
+
+function Complete-PostCheck {
+    param(
+        [string]$PassMessage,
+        [string]$FailHint
+    )
+    Write-Log 'Running post-repair check'
+    $null = Wait-SearchHost
+    $null = Get-Diagnosis
+    $result.after = Get-Snapshot
+    $failed = Get-FailedChecks
+    $result.failed_checks = $failed
+    if ($failed.Count -eq 0) {
+        $result.success = $true
+        $result.message = $PassMessage
+        Write-Log 'Post-check passed'
+    }
+    else {
+        $result.success = $false
+        $result.message = ('Post-check failed: {0}. {1}' -f ($failed -join '; '), $FailHint)
+        Write-Log $result.message 'ERROR'
+    }
 }
 
 function Restart-SearchStack {
@@ -326,53 +419,55 @@ function Invoke-SoftRepair {
 # ---- main ----
 Write-Log ("=== Windows Search Repair Action={0} ===" -f $Action)
 $null = Get-Diagnosis
+$result.before = Get-Snapshot
+
+$failHint = 'Next: press Win and type notepad. If results are still empty, run RebuildIndex with -ForceRebuildIndex (Administrator if access is denied).'
 
 switch ($Action) {
     'Diagnose' {
-        $result.message = 'Diagnosis only'
+        $result.after = $result.before
+        $result.failed_checks = @(Get-FailedChecks)
         $result.success = $true
+        $result.message = 'Diagnosis only. Review likely_layer and failed_checks, then run Repair if needed.'
     }
     'RepairSoft' {
         Invoke-SoftRepair
-        $after = Test-SystemIndex
-        $result.systemindex_ok = [bool]$after.Ok
-        $result.systemindex_hits = [int]$after.Hits
-        $result.success = $true
-        $result.message = 'Soft repair completed. Press Win and type notepad to verify.'
+        Complete-PostCheck -PassMessage 'Soft repair passed post-check. Press Win and type notepad to confirm the panel.' -FailHint $failHint
     }
     'Repair' {
         Invoke-SoftRepair
-        $after = Test-SystemIndex
-        $result.systemindex_ok = [bool]$after.Ok
-        $result.systemindex_hits = [int]$after.Hits
-        $result.success = $true
-        $result.message = 'Repair completed (service restart + cache clear + package re-register). Test: Win then type notepad.'
+        Complete-PostCheck -PassMessage 'Repair passed post-check (service, SearchHost, index, BingSearch, WebView2). Press Win and type notepad to confirm the panel.' -FailHint $failHint
     }
     'RebuildIndex' {
         $ok = Invoke-RebuildIndex
         Start-SearchHostAgain
+        $null = Wait-SearchHost
+        $null = Get-Diagnosis
+        $result.after = Get-Snapshot
+        $result.failed_checks = @(Get-FailedChecks)
         $result.success = $ok
-        $result.message = $(if ($ok) { 'Index rebuild initiated. Results improve over minutes/hours.' } else { 'Index rebuild failed or refused (need -ForceRebuildIndex, possibly Admin).' })
+        $result.message = $(if ($ok) { 'Index rebuild initiated. Results improve over minutes/hours. Press Win and type notepad later to confirm.' } else { 'Index rebuild failed or refused (need -ForceRebuildIndex, possibly Admin).' })
     }
     'All' {
         Invoke-SoftRepair
         if ($ForceRebuildIndex) {
-            $null = Invoke-RebuildIndex
+            $rebuildOk = Invoke-RebuildIndex
+            Start-SearchHostAgain
+            $null = Wait-SearchHost
+            $null = Get-Diagnosis
+            $result.after = Get-Snapshot
+            $result.failed_checks = @(Get-FailedChecks)
+            $result.success = [bool]$rebuildOk
+            $result.message = $(if ($rebuildOk) { 'Soft repair done and index rebuild initiated. Results improve over minutes/hours.' } else { 'Soft repair ran, but index rebuild failed or was refused.' })
         }
-        $after = Test-SystemIndex
-        $result.systemindex_ok = [bool]$after.Ok
-        $result.systemindex_hits = [int]$after.Hits
-        $result.success = $true
-        $result.message = 'Full soft repair done.' + $(if ($ForceRebuildIndex) { ' Index rebuild also requested.' } else { ' Use -Action RebuildIndex -ForceRebuildIndex if results still empty.' })
+        else {
+            Complete-PostCheck -PassMessage 'Full soft repair passed post-check. Press Win and type notepad to confirm the panel.' -FailHint $failHint
+        }
     }
 }
 
-# Refresh service flags
-$svc = Get-Service WSearch -ErrorAction SilentlyContinue
-$result.wsearch_running = ($svc -and $svc.Status -eq 'Running')
-$result.searchhost_running = [bool](Get-Process SearchHost -ErrorAction SilentlyContinue)
-
-($result | ConvertTo-Json -Depth 6) | Set-Content -Path $resultJson -Encoding UTF8
+$json = $result | ConvertTo-Json -Depth 8
+[System.IO.File]::WriteAllText($resultJson, $json)
 Write-Log ("JSON: {0}" -f $resultJson)
 Write-Log ("Done success={0} msg={1}" -f $result.success, $result.message)
 
@@ -381,12 +476,19 @@ Write-Host '==== SUMMARY ===='
 Write-Host ("Likely layer : {0}" -f $result.likely_layer)
 Write-Host ("WSearch      : {0}" -f $result.wsearch_running)
 Write-Host ("SYSTEMINDEX  : {0} (hits={1})" -f $result.systemindex_ok, $result.systemindex_hits)
+Write-Host ("Notepad      : {0}" -f $result.notepad_found)
 Write-Host ("SearchHost   : {0}" -f $result.searchhost_running)
+Write-Host ("BingSearch   : {0}" -f $result.bingsearch_ok)
+Write-Host ("WebView2     : {0}" -f $result.webview2_ok)
 Write-Host ("Success      : {0}" -f $result.success)
 Write-Host ("Message      : {0}" -f $result.message)
+if ($result.failed_checks -and $result.failed_checks.Count -gt 0) {
+    Write-Host ("Failed checks: {0}" -f ($result.failed_checks -join '; '))
+}
 Write-Host ("Log          : {0}" -f $logFile)
+Write-Host ("JSON         : {0}" -f $resultJson)
 Write-Host ''
 Write-Host 'Verify: press Win, type notepad. If still empty, run:'
-Write-Host '  powershell -ExecutionPolicy Bypass -File .\scripts\Repair-WindowsSearch.ps1 -Action RebuildIndex -ForceRebuildIndex'
+Write-Host '  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Repair-WindowsSearch.ps1 -Action RebuildIndex -ForceRebuildIndex'
 
 if ($result.success) { exit 0 } else { exit 1 }

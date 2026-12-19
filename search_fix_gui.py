@@ -5,15 +5,15 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PS1 = ROOT / "scripts" / "Repair-WindowsSearch.ps1"
+LOG_DIR = ROOT / "logs"
 
 
-def run_ps(action: str, force_rebuild: bool = False) -> str:
+def run_ps(action: str, force_rebuild: bool = False) -> tuple[str, int]:
     cmd = [
         "powershell",
         "-NoProfile",
@@ -35,31 +35,71 @@ def run_ps(action: str, force_rebuild: bool = False) -> str:
         cwd=str(ROOT),
     )
     out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-    return out.strip() or f"(exit {proc.returncode}, no output)"
+    return (out.strip() or f"(exit {proc.returncode}, no output)"), proc.returncode
+
+
+def latest_report() -> dict | None:
+    if not LOG_DIR.exists():
+        return None
+    files = sorted(LOG_DIR.glob("search_repair_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not files:
+        return None
+    return json.loads(files[0].read_text(encoding="utf-8-sig"))
+
+
+def format_snapshot(title: str, snap: dict | None) -> list[str]:
+    if not snap:
+        return [f"{title}: (none)"]
+    return [
+        f"{title}:",
+        f"  WSearch running: {snap.get('wsearch_running')}",
+        f"  SearchHost: {snap.get('searchhost_running')}",
+        f"  SYSTEMINDEX ok: {snap.get('systemindex_ok')} (hits={snap.get('systemindex_hits')})",
+        f"  Notepad indexed: {snap.get('notepad_found')}",
+        f"  BingSearch ok: {snap.get('bingsearch_ok')}",
+        f"  WebView2 ok: {snap.get('webview2_ok')}",
+        f"  Likely layer: {snap.get('likely_layer')}",
+    ]
+
+
+def format_report(data: dict | None) -> str:
+    if not data:
+        return "No report yet. Click Diagnose or Repair."
+    passed = bool(data.get("success"))
+    verdict = "PASS" if passed else "FAIL"
+    lines = [
+        f"Result: {verdict}",
+        f"Action: {data.get('action')}",
+        f"JSON: {data.get('json_file') or '(see logs folder)'}",
+        f"Log: {data.get('log_file') or '(see logs folder)'}",
+        f"Message: {data.get('message')}",
+        "",
+    ]
+    lines.extend(format_snapshot("Before", data.get("before")))
+    lines.append("")
+    lines.extend(format_snapshot("After", data.get("after")))
+    failed = data.get("failed_checks") or []
+    if failed:
+        lines.append("")
+        lines.append("Failed checks:")
+        for item in failed:
+            lines.append(f"  - {item}")
+    lines.append("")
+    lines.append("Actions:")
+    actions = data.get("actions_taken") or []
+    if actions:
+        for action in actions:
+            lines.append(f"  - {action}")
+    else:
+        lines.append("  (none)")
+    return "\n".join(lines)
 
 
 def latest_json() -> str:
-    log_dir = ROOT / "logs"
-    files = sorted(log_dir.glob("search_repair_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not files:
-        return "No report yet. Click Diagnose or Repair."
-    data = json.loads(files[0].read_text(encoding="utf-8"))
-    lines = [
-        f"File: {files[0].name}",
-        f"Likely layer: {data.get('likely_layer')}",
-        f"WSearch running: {data.get('wsearch_running')}",
-        f"SYSTEMINDEX ok: {data.get('systemindex_ok')} (hits={data.get('systemindex_hits')})",
-        f"SearchHost: {data.get('searchhost_running')}",
-        f"BingSearch ok: {data.get('bingsearch_ok')}",
-        f"WebView2 ok: {data.get('webview2_ok')}",
-        f"Success: {data.get('success')}",
-        f"Message: {data.get('message')}",
-        "",
-        "Actions:",
-    ]
-    for a in data.get("actions_taken") or []:
-        lines.append(f"  - {a}")
-    return "\n".join(lines)
+    try:
+        return format_report(latest_report())
+    except (OSError, json.JSONDecodeError) as exc:
+        return f"Could not read latest report: {exc}"
 
 
 def main() -> int:
@@ -67,15 +107,17 @@ def main() -> int:
         import tkinter as tk
         from tkinter import messagebox, scrolledtext
     except ImportError:
-        print(run_ps("Diagnose"))
-        return 1
+        output, code = run_ps("Diagnose")
+        print(output)
+        return code
 
     root = tk.Tk()
     root.title("Windows Search Fix")
-    root.geometry("740x560")
+    root.geometry("760x600")
     root.minsize(580, 420)
 
     bg, panel, accent, text, muted = "#152028", "#1e2f3a", "#3d9b8f", "#e8eef4", "#9fb0c3"
+    fail = "#e07a7a"
     root.configure(bg=bg)
 
     tk.Label(
@@ -89,7 +131,7 @@ def main() -> int:
     tk.Label(
         root,
         text="Fixes Search panel that opens and accepts typing but shows no results.\n"
-        "Default Repair restarts Search, clears Bing/UI caches, re-registers packages.",
+        "Repair restarts Search, clears Bing/UI caches, re-registers packages, then re-checks.",
         font=("Segoe UI", 10),
         fg=muted,
         bg=bg,
@@ -116,29 +158,55 @@ def main() -> int:
     status.pack(fill="x", padx=16, pady=(0, 12))
 
     def set_busy(msg: str) -> None:
-        status.config(text=msg)
-        for c in btn_row.winfo_children():
-            c.configure(state="disabled")
+        status.config(text=msg, fg=muted)
+        for child in btn_row.winfo_children():
+            child.configure(state="disabled")
 
-    def set_ready(msg: str = "Ready") -> None:
-        status.config(text=msg)
-        for c in btn_row.winfo_children():
-            c.configure(state="normal")
+    def set_ready(msg: str = "Ready", ok: bool | None = None) -> None:
+        color = muted if ok is None else (accent if ok else fail)
+        status.config(text=msg, fg=color)
+        for child in btn_row.winfo_children():
+            child.configure(state="normal")
 
     def append(s: str) -> None:
         output.insert("end", s + "\n\n")
         output.see("end")
 
+    def finish(label: str, action: str, stdout: str, code: int) -> None:
+        append(f"=== {label} ===\n{stdout}")
+        report = None
+        try:
+            report = latest_report()
+        except (OSError, json.JSONDecodeError) as exc:
+            append(f"Could not read latest report: {exc}")
+        else:
+            append(format_report(report))
+
+        passed = bool(report.get("success")) if report else code == 0
+        if action == "Diagnose":
+            set_ready("Finished: Diagnose", ok=True)
+            return
+
+        if passed:
+            set_ready(f"PASS: {label}", ok=True)
+            if action in {"Repair", "RepairSoft", "All"}:
+                messagebox.showinfo(
+                    "Verify Search",
+                    "Post-check passed.\n\nPress Win and type notepad to confirm results appear.",
+                )
+        else:
+            set_ready(f"FAIL: {label}", ok=False)
+            hint = (report or {}).get("message") or "Repair did not pass the post-check."
+            messagebox.showwarning("Repair did not pass", hint)
+
     def run_async(action: str, label: str, force: bool = False) -> None:
         def worker() -> None:
             try:
-                result = run_ps(action, force_rebuild=force)
-                root.after(0, lambda: append(f"=== {label} ===\n{result}"))
-                root.after(0, lambda: append(latest_json()))
-                root.after(0, lambda: set_ready(f"Finished: {label}"))
+                stdout, code = run_ps(action, force_rebuild=force)
+                root.after(0, lambda: finish(label, action, stdout, code))
             except Exception as exc:  # noqa: BLE001
                 root.after(0, lambda: messagebox.showerror("Error", str(exc)))
-                root.after(0, lambda: set_ready("Error"))
+                root.after(0, lambda: set_ready("Error", ok=False))
 
         set_busy(f"Running {label}…")
         threading.Thread(target=worker, daemon=True).start()
@@ -149,7 +217,7 @@ def main() -> int:
                 return
             run_async(action, caption, force=force)
 
-        b = tk.Button(
+        button = tk.Button(
             btn_row,
             text=caption,
             command=on_click,
@@ -161,7 +229,7 @@ def main() -> int:
             pady=6,
             font=("Segoe UI", 10, "bold"),
         )
-        b.pack(side="left", padx=(0, 8))
+        button.pack(side="left", padx=(0, 8))
 
     make_btn("Diagnose", "Diagnose")
     make_btn("Repair", "Repair")
